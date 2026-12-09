@@ -401,7 +401,7 @@ document.getElementById('bt-run').addEventListener('click', runBacktest);
 
 /* ----------------- LIVE PRICES ----------------- */
 // Cloudflare Worker that returns live Yahoo quotes (see worker/live-quotes.js). Empty = snapshot only.
-const LIVE_API = '';
+const LIVE_API = 'https://fno-live-quotes.dhruvan2510.workers.dev';
 const LIVE_POLL_MS = 5000;          // during market hours
 const IDLE_POLL_MS = 5 * 60 * 1000; // outside market hours
 const CHUNK = 40;
