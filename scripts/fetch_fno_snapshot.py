@@ -137,7 +137,8 @@ def fetch_prices_and_returns(yf_symbols):
             "w1": pct(last_price, ref_price(target_1w)),
             "m1": pct(last_price, ref_price(target_1m)),
             "y1": pct(last_price, ref_price(target_1y)),
-            "h":  pct(last_price, float(close.max())),
+            # 52-week high, not the all-time high of the 10-year history kept for backtests.
+            "h":  pct(last_price, float(close[close.index > target_1y].max())),
             "_dates":  [d.strftime("%Y-%m-%d") for d in close.index],
             "_closes": [round(float(v), 2) for v in close.values],
         })
@@ -162,9 +163,17 @@ def fetch_market_caps(rows):
 
 
 def align_to_canonical_dates(rows):
-    """Build a canonical trading_days array (longest history) and align each
-    ticker's closes to it (insert null where the ticker has no data)."""
-    canonical_dates = max((r["_dates"] for r in rows), key=len, default=[])
+    """Build a canonical trading_days array and align each ticker's closes to it
+    (insert null where the ticker has no data).
+
+    The array is every date that at least half the tickers have, capped to HISTORY_DAYS. It used to be
+    the single longest history, which silently dropped the newest day for EVERY stock
+    whenever that one ticker happened to lack it."""
+    from collections import Counter
+    counts = Counter(d for r in rows for d in r["_dates"])
+    # A real trading day is one most tickers have; this drops a stray bar on a single ticker.
+    need = max(1, len(rows) // 2)
+    canonical_dates = sorted(d for d, n in counts.items() if n >= need)[-HISTORY_DAYS:]
     date_index = {d: i for i, d in enumerate(canonical_dates)}
     n = len(canonical_dates)
     out_rows = []
@@ -187,6 +196,31 @@ def main():
     rows = fetch_prices_and_returns(yf_symbols)
     fetch_market_caps(rows)
     canonical_dates, rows_out = align_to_canonical_dates(rows)
+
+    # Never let a refresh go BACKWARDS. Late at night Yahoo sometimes returns history that
+    # stops a day early; saving that replaced correct numbers with the previous day's
+    # (e.g. VEDL on 8 Dec 2026 showed 7 Dec's +3.40% instead of 8 Dec's -1.48%).
+    if OUT_FILE.exists() and canonical_dates:
+        try:
+            old = json.loads(OUT_FILE.read_text())
+            old_last = (old.get("trading_days") or [""])[-1]
+        except Exception:
+            old, old_last = {}, ""
+        new_last = canonical_dates[-1]
+        if old_last and new_last < old_last:
+            print(f"Yahoo returned stale history (latest day {new_last}, snapshot already has "
+                  f"{old_last}); keeping the existing snapshot.", file=sys.stderr)
+            return
+        old_rows = {r["s"]: r for r in old.get("rows", [])} if old_last == new_last else {}
+        kept = 0
+        for r in rows_out:
+            o = old_rows.get(r["s"])
+            # Same latest day, but this one ticker lost its newest close -> keep the old row.
+            if (o and r["c"] and r["c"][-1] is None and o.get("c") and o["c"][-1] is not None
+                    and len(o["c"]) == len(r["c"])):
+                r.clear(); r.update(o); kept += 1
+        if kept:
+            print(f"Kept previous data for {kept} tickers whose newest close went missing.", file=sys.stderr)
 
     out = {
         "fetched_at": dt.datetime.utcnow().isoformat() + "Z",

@@ -73,3 +73,13 @@ Add or remove symbols in `scripts/fno_tickers.py`. Use NSE symbols without the `
 ## License
 
 MIT.
+
+## Live prices
+
+The table updates every 5 seconds during market hours (09:00–15:35 IST, Mon–Fri) from a small
+Cloudflare Worker (`worker/live-quotes.js`) that fetches Yahoo Finance quotes. `snapshot.json`
+still provides the price history used for 1W / 1M / 1Y / 52W-high and backtests.
+
+Setup (once): Cloudflare dashboard → Workers & Pages → Create → Worker → paste
+`worker/live-quotes.js` → Deploy, then put the worker's URL in `LIVE_API` near the bottom of
+`index.html`. With `LIVE_API` empty the page shows the snapshot only.

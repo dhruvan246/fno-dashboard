@@ -52,6 +52,15 @@
   .loading, .error { padding: 40px 20px; text-align: center; color: #6b7280; }
   .error { color: #b91c1c; }
   .hidden { display: none; }
+  .live-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #9ca3af; margin-right: 6px; vertical-align: 1px; }
+  .live-dot.on { background: #16a34a; box-shadow: 0 0 0 0 rgba(22,163,74,.6); animation: pulse 1.6s infinite; }
+  .live-dot.err { background: #dc2626; }
+  @keyframes pulse { 0% { box-shadow: 0 0 0 0 rgba(22,163,74,.6); } 70% { box-shadow: 0 0 0 7px rgba(22,163,74,0); } 100% { box-shadow: 0 0 0 0 rgba(22,163,74,0); } }
+  #live-status { font-size: 12px; color: #374151; font-weight: 500; }
+  td.flash-up { animation: flashUp 1.2s ease-out; }
+  td.flash-down { animation: flashDown 1.2s ease-out; }
+  @keyframes flashUp { from { background: #bbf7d0; } to { background: transparent; } }
+  @keyframes flashDown { from { background: #fecaca; } to { background: transparent; } }
 
   /* Backtest panel */
   .backtest { padding: 16px 20px; background: #fefefe; }
@@ -79,6 +88,7 @@
   <div>
     <h1>NSE F&amp;O Dashboard</h1>
     <div class="meta" id="meta">Loading&hellip;</div>
+    <div id="live-status"><span class="live-dot" id="live-dot"></span><span id="live-text">Connecting to live prices&hellip;</span></div>
   </div>
   <div><span class="pill" id="count-pill">…</span></div>
 </div>
@@ -199,8 +209,10 @@ function renderRows(data, showRange) {
   const body = document.getElementById('body');
   body.innerHTML = data.map(r => {
     const rangeCell = showRange ? `<td class="range-col">${fmtPct(r.r)}</td>` : '';
-    return `<tr><td>${r.s}</td><td>${fmtPrice(r.p)}</td><td>${fmtMcap(r.m)}</td>${rangeCell}<td>${fmtPct(r.d1)}</td><td>${fmtPct(r.w1)}</td><td>${fmtPct(r.m1)}</td><td>${fmtPct(r.y1)}</td><td>${fmt52wHigh(r.h)}</td></tr>`;
+    const fl = r._flash ? ` class="flash-${r._flash}"` : '';
+    return `<tr><td>${r.s}</td><td${fl}>${fmtPrice(r.p)}</td><td>${fmtMcap(r.m)}</td>${rangeCell}<td>${fmtPct(r.d1)}</td><td>${fmtPct(r.w1)}</td><td>${fmtPct(r.m1)}</td><td>${fmtPct(r.y1)}</td><td>${fmt52wHigh(r.h)}</td></tr>`;
   }).join('');
+  for (const r of data) r._flash = null;
 }
 
 function render() {
@@ -386,6 +398,102 @@ function runBacktest() {
 }
 document.getElementById('bt-run').addEventListener('click', runBacktest);
 
+
+/* ----------------- LIVE PRICES ----------------- */
+// Cloudflare Worker that returns live Yahoo quotes (see worker/live-quotes.js). Empty = snapshot only.
+const LIVE_API = '';
+const LIVE_POLL_MS = 5000;          // during market hours
+const IDLE_POLL_MS = 5 * 60 * 1000; // outside market hours
+const CHUNK = 40;
+let liveTimer = null, liveFails = 0, lastLiveAt = null;
+
+function istParts(ms) {
+  const f = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', weekday: 'short', hour12: false });
+  const o = {}; for (const x of f.formatToParts(new Date(ms))) o[x.type] = x.value;
+  return { date: `${o.year}-${o.month}-${o.day}`, mins: (+o.hour % 24) * 60 + (+o.minute), wd: o.weekday };
+}
+function marketOpenNow() {
+  const t = istParts(Date.now());
+  if (t.wd === 'Sat' || t.wd === 'Sun') return false;
+  return t.mins >= 9 * 60 && t.mins <= 15 * 60 + 35;   // 09:00 pre-open to 15:35
+}
+function shiftDate(dateStr, { days = 0, months = 0, years = 0 }) {
+  const d = new Date(dateStr + 'T00:00:00Z');
+  d.setUTCFullYear(d.getUTCFullYear() + years);
+  d.setUTCMonth(d.getUTCMonth() + months);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+// Last close in the snapshot on or before `dateStr` (strictly before when `strict`).
+function closeAtOrBefore(row, dateStr, strict) {
+  let i = findIdxAtOrBefore(dateStr);
+  if (strict && i >= 0 && dates[i] === dateStr) i--;
+  while (i >= 0 && row.c[i] == null) i--;
+  return i >= 0 ? row.c[i] : null;
+}
+function pctChg(a, b) { return (a != null && b) ? +((a / b - 1) * 100).toFixed(2) : null; }
+
+function applyQuote(row, q) {
+  const today = istParts((q.t ? q.t * 1000 : Date.now())).date;   // trading date of this price
+  const p = q.p;
+  const prev = q.pc ?? closeAtOrBefore(row, today, true);
+  if (row.p != null && p !== row.p) row._flash = p > row.p ? 'up' : 'down';
+  row.p = +p.toFixed(2);
+  row.d1 = pctChg(p, prev);
+  row.w1 = pctChg(p, closeAtOrBefore(row, shiftDate(today, { days: -7 })));
+  row.m1 = pctChg(p, closeAtOrBefore(row, shiftDate(today, { months: -1 })));
+  row.y1 = pctChg(p, closeAtOrBefore(row, shiftDate(today, { years: -1 })));
+  // 52-week high = highest close in the last 52 weeks, including today's price.
+  const from = shiftDate(today, { years: -1 });
+  let hi = p;
+  for (let i = dates.length - 1; i >= 0 && dates[i] >= from; i--) if (row.c[i] != null && row.c[i] > hi) hi = row.c[i];
+  row.h = pctChg(p, hi);
+}
+
+function setLiveStatus(state, text) {
+  document.getElementById('live-dot').className = 'live-dot' + (state === 'on' ? ' on' : state === 'err' ? ' err' : '');
+  document.getElementById('live-text').textContent = text;
+}
+
+async function pollLive() {
+  clearTimeout(liveTimer);
+  const open = marketOpenNow();
+  if (!document.hidden) {
+    try {
+      const syms = rows.map(r => r.s);
+      const chunks = [];
+      for (let i = 0; i < syms.length; i += CHUNK) chunks.push(syms.slice(i, i + CHUNK));
+      const results = await Promise.all(chunks.map(c =>
+        fetch(`${LIVE_API.replace(/\/$/, '')}/quotes?s=${encodeURIComponent(c.join(','))}`, { cache: 'no-store' })
+          .then(r => r.ok ? r.json() : Promise.reject(new Error('HTTP ' + r.status)))));
+      const q = Object.assign({}, ...results.map(x => x.q || {}));
+      let n = 0, newest = 0;
+      for (const row of rows) { const x = q[row.s]; if (x && x.p != null) { applyQuote(row, x); n++; newest = Math.max(newest, x.t || 0); } }
+      if (!n) throw new Error('no prices returned');
+      liveFails = 0; lastLiveAt = Date.now();
+      if (rangeFromIdx != null) recomputeRange();
+      render();
+      const isLive = open && newest && istParts(newest * 1000).date === istParts(Date.now()).date;
+      const asOf = newest ? new Date(newest * 1000).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', second: isLive ? '2-digit' : undefined }) : '';
+      setLiveStatus(isLive ? 'on' : 'off', isLive
+        ? `LIVE · ${n}/${rows.length} stocks · last trade ${asOf} IST · refreshes every ${LIVE_POLL_MS / 1000}s`
+        : `Market closed · prices as of ${asOf} IST`);
+    } catch (e) {
+      liveFails++;
+      setLiveStatus('err', `Live prices unavailable (${e.message}) — showing ${lastLiveAt ? 'last live prices' : 'snapshot'}; retrying…`);
+    }
+  }
+  const wait = open ? LIVE_POLL_MS * Math.min(1 + liveFails, 6) : IDLE_POLL_MS;
+  liveTimer = setTimeout(pollLive, wait);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && LIVE_API && rows.length) pollLive(); });
+
+function startLive() {
+  if (!LIVE_API) { setLiveStatus('off', 'Live prices not connected — showing the snapshot below.'); return; }
+  pollLive();
+}
+
 /* ----------------- LOAD ----------------- */
 fetch('snapshot.json?t=' + Date.now())
   .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
@@ -396,7 +504,7 @@ fetch('snapshot.json?t=' + Date.now())
     const fetched = new Date(snap.fetched_at);
     const fetchedStr = fetched.toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Kolkata' });
     document.getElementById('meta').textContent =
-      `Snapshot from Yahoo Finance · ${fetchedStr} IST · ${dates.length} trading days of history`;
+      `Price history from Yahoo Finance up to ${fmtDate(dates[dates.length - 1])} (saved ${fetchedStr} IST) · ${dates.length} trading days`;
     document.getElementById('search').disabled = false;
     const fromEl = document.getElementById('range-from'), toEl = document.getElementById('range-to');
     if (dates.length) {
@@ -417,6 +525,7 @@ fetch('snapshot.json?t=' + Date.now())
       `Pick a custom date range above (or use a quick button) to compute returns between any two dates. ` +
       `Click any column header to sort. Switch to the <b>Backtest</b> tab to run momentum strategies.`;
     render();
+    startLive();
   })
   .catch(err => {
     document.getElementById('body').innerHTML =
